@@ -16,7 +16,8 @@
 package fuse
 
 /*
-#cgo darwin CFLAGS: -DFUSE_USE_VERSION=28 -D_FILE_OFFSET_BITS=64 -I/usr/local/include/osxfuse/fuse -I/usr/local/include/fuse
+#cgo darwin,!fuse3 CFLAGS: -DFUSE_USE_VERSION=28 -D_FILE_OFFSET_BITS=64 -I/usr/local/include/osxfuse/fuse -I/usr/local/include/fuse
+#cgo darwin,fuse3 CFLAGS: -DFUSE_USE_VERSION=39 -D_FILE_OFFSET_BITS=64 -DFUSE_DARWIN_ENABLE_EXTENSIONS=0 -I/usr/local/include/fuse3
 #cgo freebsd,!fuse3 CFLAGS: -DFUSE_USE_VERSION=28 -D_FILE_OFFSET_BITS=64 -I/usr/local/include/fuse
 #cgo freebsd,fuse3 CFLAGS: -DFUSE_USE_VERSION=39 -D_FILE_OFFSET_BITS=64 -I/usr/local/include/fuse3
 #cgo netbsd CFLAGS: -DFUSE_USE_VERSION=28 -D_FILE_OFFSET_BITS=64 -D_KERNTYPES
@@ -129,6 +130,10 @@ static struct fuse_context *(*pfn_fuse_get_context)(void);
 static int (*pfn_fuse_opt_parse)(struct fuse_args *args, void *data,
     const struct fuse_opt opts[], fuse_opt_proc_t proc);
 static void (*pfn_fuse_opt_free_args)(struct fuse_args *args);
+#if defined(__APPLE__)
+static void (*pfn_fuse_darwin_set_feature_flag)(
+    struct fuse_conn_info *conn, uint64_t flag);
+#endif
 
 static inline int inl_fuse_main_real(int argc, char *argv[],
     const struct fuse_operations *ops, size_t opsize, void *data)
@@ -156,12 +161,23 @@ static inline void inl_fuse_opt_free_args(struct fuse_args *args)
 	cgofuse_init_fast(1);
 	return pfn_fuse_opt_free_args(args);
 }
+#if defined(__APPLE__) && FUSE_USE_VERSION >= 30
+static inline void inl_fuse_darwin_set_feature_flag(struct fuse_conn_info *conn,
+    uint64_t flag)
+{
+	cgofuse_init_fast(1);
+	return pfn_fuse_darwin_set_feature_flag(conn, flag);
+}
+#endif
 
 #define fuse_main_real			inl_fuse_main_real
 #define fuse_exit			fuse_exit_DO_NOT_USE
 #define fuse_get_context		inl_fuse_get_context
 #define fuse_opt_parse			inl_fuse_opt_parse
 #define fuse_opt_free_args		inl_fuse_opt_free_args
+#if defined(__APPLE__) && FUSE_USE_VERSION >= 30
+#define fuse_darwin_set_feature_flag	inl_fuse_darwin_set_feature_flag
+#endif
 
 static void *cgofuse_init_fuse(void)
 {
@@ -176,11 +192,15 @@ static void *cgofuse_init_fuse(void)
 	if (0 != dylib_path)
 		h = dlopen(dylib_path, RTLD_NOW);
 	if (0 == h)
+#if FUSE_USE_VERSION < 30
 		h = dlopen("/usr/local/lib/libfuse.2.dylib", RTLD_NOW); // MacFUSE/OSXFuse >= v4
 	if (0 == h)
 		h = dlopen("/usr/local/lib/libosxfuse.2.dylib", RTLD_NOW); // MacFUSE/OSXFuse < v4
 	if (0 == h)
 		h = dlopen("/usr/local/lib/libfuse-t.dylib", RTLD_NOW); // FUSE-T
+#else
+		h = dlopen("/usr/local/lib/libfuse3.dylib", RTLD_NOW); // MacFUSE/OSXFuse >= v4.10
+#endif
 #elif defined(__FreeBSD__)
 #if FUSE_USE_VERSION < 30
 	h = dlopen("libfuse.so.2", RTLD_NOW);
@@ -209,6 +229,9 @@ static void *cgofuse_init_fuse(void)
 	CGOFUSE_GET_API(fuse_get_context);
 	CGOFUSE_GET_API(fuse_opt_parse);
 	CGOFUSE_GET_API(fuse_opt_free_args);
+#if defined(__APPLE__) && FUSE_USE_VERSION >= 30
+	CGOFUSE_GET_API(fuse_darwin_set_feature_flag);
+#endif
 
 	return h;
 
@@ -425,7 +448,11 @@ static inline void hostAsgnCconninfo(struct fuse_conn_info *conn,
 {
 #if defined(__APPLE__)
 	if (capCaseInsensitive)
+#if FUSE_USE_VERSION >= 30
+		fuse_darwin_set_feature_flag(conn, FUSE_DARWIN_CAP_CASE_INSENSITIVE);
+#else
 		FUSE_ENABLE_CASE_INSENSITIVE(conn);
+#endif
 #elif defined(__NetBSD__) || defined(__OpenBSD__)
 #elif defined(__FreeBSD__) || defined(__linux__)
 #if FUSE_USE_VERSION >= 30
@@ -590,7 +617,7 @@ static inline int hostFilldir(fuse_fill_dir_t filler, void *buf,
 #endif
 }
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && FUSE_USE_VERSION < 30
 static int _hostSetxattr(char *path, char *name, char *value, size_t size, int flags,
 	uint32_t position)
 {
@@ -664,7 +691,7 @@ static int hostMount(int argc, char *argv[], void *data)
 		.flush = (int (*)(const char *, struct fuse_file_info *))go_hostFlush,
 		.release = (int (*)(const char *, struct fuse_file_info *))go_hostRelease,
 		.fsync = (int (*)(const char *, int, struct fuse_file_info *))go_hostFsync,
-#if defined(__APPLE__)
+#if defined(__APPLE__) && FUSE_USE_VERSION < 30
 		.setxattr = (int (*)(const char *, const char *, const char *, size_t, int, uint32_t))
 			_hostSetxattr,
 		.getxattr = (int (*)(const char *, const char *, char *, size_t, uint32_t))
@@ -704,7 +731,7 @@ static int hostMount(int argc, char *argv[], void *data)
 #else
 		.utimens = (int (*)(const char *, const fuse_timespec_t [2], struct fuse_file_info *))go_hostUtimens3,
 #endif
-#if defined(__APPLE__) || (defined(_WIN32) && defined(FSP_FUSE_CAP_STAT_EX))
+#if (defined(__APPLE__) && FUSE_USE_VERSION < 30) || (defined(_WIN32) && defined(FSP_FUSE_CAP_STAT_EX))
 		.setchgtime = (int (*)(const char *, const fuse_timespec_t *))go_hostSetchgtime,
 		.setcrtime = (int (*)(const char *, const fuse_timespec_t *))go_hostSetcrtime,
 		.chflags = (int (*)(const char *, uint32_t))go_hostChflags,
